@@ -10,7 +10,9 @@ import subprocess
 import os
 import time
 import logging
-from typing import List, Dict, Optional, Tuple
+import threading
+import re
+from typing import List, Dict, Optional, Tuple, Callable
 from dataclasses import dataclass
 from enum import Enum
 
@@ -40,6 +42,12 @@ class ModuleManagerFixed:
         self.server_type = self.discovery.server_type
         self.loaded_modules: List[ModuleInfo] = []
         self.virtual_device_name = "multisound_virtual"
+        
+        # Volume monitoring
+        self.volume_monitor_thread = None
+        self.volume_monitor_running = False
+        self.current_volume = 1.0
+        self.volume_callback: Optional[Callable[[float], None]] = None
         
         logger.info(f"Fixed module manager initialized for {self.server_type.value}")
     
@@ -94,7 +102,7 @@ class ModuleManagerFixed:
         modules = []
         current_module = {}
         
-        for line in output.split('\\n'):
+        for line in output.split('\n'):
             line = line.strip()
             if line.startswith('Module #'):
                 if current_module:
@@ -178,11 +186,17 @@ class ModuleManagerFixed:
         if not loopback_ids:
             raise ModuleLoadError("No loopbacks were created successfully")
         
+        # Start volume monitoring
+        self.start_volume_monitoring()
+        
         logger.info(f"🎉 Successfully setup virtual device with {len(loopback_ids)} outputs")
         return True
     
     def cleanup_virtual_device(self) -> bool:
         """Remove all multi-sound related modules"""
+        # Stop volume monitoring first
+        self.stop_volume_monitoring()
+        
         if not self.loaded_modules:
             logger.info("No modules to clean up")
             return True
@@ -216,6 +230,118 @@ class ModuleManagerFixed:
                 logger.info(f"Cleaning up orphaned module {module['id']}: {module.get('name')}")
                 self._unload_module(module['id'])
     
+    def set_volume_callback(self, callback: Callable[[float], None]):
+        """Set callback function to be called when volume changes"""
+        self.volume_callback = callback
+    
+    def get_virtual_device_volume(self) -> Optional[float]:
+        """Get current volume of the virtual device"""
+        if not self.is_multisound_loaded():
+            return None
+        
+        try:
+            success, output = self._run_pactl_command(['list', 'sinks'])
+            if not success:
+                return None
+            
+            # Parse sink information to find our virtual device
+            current_sink = {}
+            for line in output.split('\n'):
+                line = line.strip()
+                if line.startswith('Name:') and self.virtual_device_name in line:
+                    current_sink['found'] = True
+                elif current_sink.get('found') and line.startswith('Volume:'):
+                    # Parse volume line: "Volume: front-left: 65536 / 100% / 0.00 dB"
+                    volume_match = re.search(r'(\d+)%', line)
+                    if volume_match:
+                        return float(volume_match.group(1)) / 100.0
+            
+            return None
+            
+        except Exception as e:
+            logger.error(f"Error getting virtual device volume: {e}")
+            return None
+    
+    def set_virtual_device_volume(self, volume: float) -> bool:
+        """Set volume of the virtual device"""
+        if not self.is_multisound_loaded():
+            logger.warning("Cannot set volume: Multi-sound not loaded")
+            return False
+        
+        try:
+            # Convert volume (0.0-2.0) to percentage (0-200%)
+            volume_percent = int(volume * 100)
+            volume_percent = max(0, min(200, volume_percent))  # Clamp to 0-200%
+            
+            success, output = self._run_pactl_command(
+                ['set-sink-volume', self.virtual_device_name, f'{volume_percent}%']
+            )
+            
+            if success:
+                self.current_volume = volume
+                logger.info(f"Set virtual device volume to {volume_percent}%")
+                return True
+            else:
+                logger.error(f"Failed to set volume: {output}")
+                return False
+                
+        except Exception as e:
+            logger.error(f"Error setting virtual device volume: {e}")
+            return False
+    
+    def start_volume_monitoring(self):
+        """Start monitoring volume changes of the virtual device"""
+        if self.volume_monitor_running:
+            return
+        
+        self.volume_monitor_running = True
+        self.volume_monitor_thread = threading.Thread(
+            target=self._volume_monitor_loop, 
+            daemon=True
+        )
+        self.volume_monitor_thread.start()
+        logger.info("Volume monitoring started")
+    
+    def stop_volume_monitoring(self):
+        """Stop volume monitoring"""
+        if not self.volume_monitor_running:
+            return
+        
+        self.volume_monitor_running = False
+        if self.volume_monitor_thread:
+            self.volume_monitor_thread.join(timeout=2)
+        logger.info("Volume monitoring stopped")
+    
+    def _volume_monitor_loop(self):
+        """Background thread to monitor volume changes"""
+        last_volume = self.current_volume
+        
+        while self.volume_monitor_running:
+            try:
+                if self.is_multisound_loaded():
+                    current_volume = self.get_virtual_device_volume()
+                    
+                    if current_volume is not None and abs(current_volume - last_volume) > 0.01:
+                        # Volume changed significantly
+                        logger.info(f"Volume changed: {last_volume:.2f} -> {current_volume:.2f}")
+                        last_volume = current_volume
+                        self.current_volume = current_volume
+                        
+                        # Notify callback if set
+                        if self.volume_callback:
+                            try:
+                                self.volume_callback(current_volume)
+                            except Exception as e:
+                                logger.error(f"Volume callback error: {e}")
+                
+                time.sleep(0.5)  # Check every 500ms
+                
+            except Exception as e:
+                logger.error(f"Volume monitoring error: {e}")
+                time.sleep(1)
+        
+        logger.debug("Volume monitoring loop ended")
+    
     def get_status(self) -> Dict:
         """Get current status of the multi-sound setup"""
         return {
@@ -224,7 +350,9 @@ class ModuleManagerFixed:
             'loaded_modules': len(self.loaded_modules),
             'virtual_device_name': self.virtual_device_name,
             'ladspa_plugin_available': False,  # We're not using LADSPA anymore
-            'simplified_mode': True
+            'simplified_mode': True,
+            'volume_monitoring': self.volume_monitor_running,
+            'current_volume': self.current_volume
         }
 
 def main():

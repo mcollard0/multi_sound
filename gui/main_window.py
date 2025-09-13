@@ -66,6 +66,9 @@ class MultiSoundWindow(Gtk.Window):
         # Start status updates
         self._start_status_updates()
         
+        # Setup volume monitoring callback
+        self.module_manager.set_volume_callback(self._on_volume_changed_externally)
+        
         logger.info("Multi-Sound GUI initialized")
     
     def _setup_window(self):
@@ -402,6 +405,12 @@ class MultiSoundWindow(Gtk.Window):
                                    "Maximum 4 output devices are supported.")
             return
         
+        # Immediately update UI to show loading state
+        self.load_button.set_sensitive(False)
+        self.unload_button.set_sensitive(False)
+        self.load_button.set_label("Loading...")
+        self.status_label.set_markup('<span color="blue"><b>Loading...</b></span>')
+        
         # Get device objects
         all_devices = self.device_discovery.discover_devices(
             include_monitors=True, include_virtual=True
@@ -434,6 +443,12 @@ class MultiSoundWindow(Gtk.Window):
     
     def _on_unload_clicked(self, button):
         """Handle unload button click"""
+        # Immediately update UI to show unloading state
+        self.load_button.set_sensitive(False)
+        self.unload_button.set_sensitive(False)
+        self.unload_button.set_label("Unloading...")
+        self.status_label.set_markup('<span color="orange"><b>Unloading...</b></span>')
+        
         loading_dialog = self._create_loading_dialog("Unloading Multi-Sound...")
         
         def unload_in_thread():
@@ -449,6 +464,10 @@ class MultiSoundWindow(Gtk.Window):
         """Handle load completion"""
         dialog.destroy()
         
+        # Restore button labels and update states
+        self.load_button.set_label("Load Multi-Sound")
+        self.unload_button.set_label("Unload Multi-Sound")
+        
         if success:
             self.selected_devices = selected_devices
             self.is_loaded = True
@@ -457,6 +476,7 @@ class MultiSoundWindow(Gtk.Window):
             device_ids = [d.id for d in selected_devices]
             self.config_manager.update_config(enabled_outputs=device_ids)
             
+            # Update UI state (this will set button sensitivities correctly)
             self._update_ui_state()
             
             # Show success message
@@ -464,24 +484,41 @@ class MultiSoundWindow(Gtk.Window):
             self._show_info_dialog("Multi-Sound Loaded", 
                                  f"Successfully loaded Multi-Sound with outputs:\\n{device_names}")
         else:
+            # Load failed - reset to unloaded state
+            self.is_loaded = False
+            self._update_ui_state()
             self._show_error_dialog("Load Failed", 
                                   "Failed to load Multi-Sound. Check the logs for details.")
     
     def _on_load_error(self, error_msg, dialog):
         """Handle load error"""
         dialog.destroy()
+        
+        # Restore button states
+        self.load_button.set_label("Load Multi-Sound")
+        self.unload_button.set_label("Unload Multi-Sound")
+        self.is_loaded = False
+        self._update_ui_state()
+        
         self._show_error_dialog("Load Error", f"Error loading Multi-Sound:\\n{error_msg}")
     
     def _on_unload_completed(self, success, dialog):
         """Handle unload completion"""
         dialog.destroy()
         
+        # Restore button labels
+        self.load_button.set_label("Load Multi-Sound")
+        self.unload_button.set_label("Unload Multi-Sound")
+        
         if success:
             self.selected_devices = []
             self.is_loaded = False
+            # Update UI state (this will set button sensitivities correctly)
             self._update_ui_state()
             self._show_info_dialog("Multi-Sound Unloaded", "Multi-Sound has been unloaded successfully.")
         else:
+            # Unload failed - keep current state but restore buttons
+            self._update_ui_state()
             self._show_error_dialog("Unload Failed", 
                                   "Failed to unload Multi-Sound. Check the logs for details.")
     
@@ -491,13 +528,52 @@ class MultiSoundWindow(Gtk.Window):
         self._show_error_dialog("Unload Error", f"Error unloading Multi-Sound:\\n{error_msg}")
     
     def _on_volume_changed(self, scale):
-        """Handle volume scale change"""
+        """Handle volume scale change from GUI"""
         value = scale.get_value()
         self.volume_value_label.set_text(f"{value:.1f}")
         self.config_manager.update_config(volume=value)
         
-        # If loaded, this would require reloading the module with new volume
-        # For now, we'll just update the config
+        # Apply volume change immediately if loaded
+        if self.is_loaded:
+            success = self.module_manager.set_virtual_device_volume(value)
+            if not success:
+                logger.warning("Failed to update volume in real-time")
+    
+    def _on_volume_changed_externally(self, new_volume: float):
+        """Handle volume changes from system (external to GUI)"""
+        def update_gui():
+            # Update the GUI volume control to match system volume
+            self.volume_scale.set_value(new_volume)
+            self.volume_value_label.set_text(f"{new_volume:.1f}")
+            
+            # Update config
+            self.config_manager.update_config(volume=new_volume)
+            
+            # Show brief status update
+            self._show_volume_change_notification(new_volume)
+        
+        # Schedule GUI update on main thread
+        GLib.idle_add(update_gui)
+    
+    def _show_volume_change_notification(self, volume: float):
+        """Show brief notification of volume change"""
+        # Update status temporarily
+        old_text = self.status_label.get_text()
+        volume_percent = int(volume * 100)
+        
+        if volume < 0.05:  # Very low volume warning
+            self.status_label.set_markup(f'<span color="orange"><b>Volume Low: {volume_percent}%</b></span>')
+        elif volume == 0.0:  # Muted warning
+            self.status_label.set_markup(f'<span color="red"><b>Volume Muted!</b></span>')
+        else:
+            self.status_label.set_markup(f'<span color="blue"><b>Volume: {volume_percent}%</b></span>')
+        
+        # Restore original status after 2 seconds
+        def restore_status():
+            self._update_ui_state()
+            return False
+        
+        GLib.timeout_add(2000, restore_status)
     
     def _on_show_monitors_toggled(self, checkbox):
         """Handle show monitors toggle"""
@@ -525,6 +601,10 @@ class MultiSoundWindow(Gtk.Window):
         width, height = self.get_size()
         self.config_manager.update_config(window_width=width, window_height=height)
         
+        # Stop status updates
+        if self.status_timeout_id:
+            GLib.source_remove(self.status_timeout_id)
+        
         # Cleanup if loaded
         if self.is_loaded:
             response = self._show_question_dialog(
@@ -532,11 +612,17 @@ class MultiSoundWindow(Gtk.Window):
                 "Multi-Sound is currently active. Unload before closing?"
             )
             if response == Gtk.ResponseType.YES:
-                # Unload synchronously
+                # Unload synchronously (this will stop volume monitoring)
                 try:
                     self.module_manager.cleanup_virtual_device()
                 except Exception as e:
                     logger.error(f"Error unloading on exit: {e}")
+        else:
+            # Stop volume monitoring even if not loaded
+            try:
+                self.module_manager.stop_volume_monitoring()
+            except Exception as e:
+                logger.error(f"Error stopping volume monitoring: {e}")
         
         return False  # Allow window to close
     

@@ -1,0 +1,1 @@
+# Multi-Sound - Audio Output Splitter\n\nA Python-based audio output device that processes input sound streams and outputs to multiple sound devices simultaneously using LADSPA plugins, similar to NoiseTorch.\n

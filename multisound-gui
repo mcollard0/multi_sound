@@ -1,0 +1,33 @@
+#!/usr/bin/python3
+"""
+Multi-Sound GUI Launcher
+
+Launch the GTK GUI application for Multi-Sound audio splitter.
+"""
+
+import sys
+import os
+from pathlib import Path
+
+# Add the project directory to Python path
+project_dir = Path(__file__).parent.absolute()
+sys.path.insert(0, str(project_dir))
+
+# Set environment variables for proper GTK theme
+os.environ.setdefault('GTK_THEME', 'Adwaita:dark')
+
+# Import and run the GUI
+try:
+    from gui.main_window import main
+    
+    if __name__ == '__main__':
+        main()
+        
+except ImportError as e:
+    print(f"Error importing GUI modules: {e}", file=sys.stderr)
+    print("Make sure all dependencies are installed:", file=sys.stderr)
+    print("  sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0", file=sys.stderr)
+    sys.exit(1)
+except Exception as e:
+    print(f"Error running Multi-Sound GUI: {e}", file=sys.stderr)
+    sys.exit(1)

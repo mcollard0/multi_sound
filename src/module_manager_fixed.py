@@ -43,6 +43,9 @@ class ModuleManagerFixed:
         self.loaded_modules: List[ModuleInfo] = []
         self.virtual_device_name = "multisound_virtual"
         
+        # Target devices for volume propagation
+        self.target_devices: List[AudioDevice] = []
+        
         # Volume monitoring
         self.volume_monitor_thread = None
         self.volume_monitor_running = False
@@ -153,6 +156,9 @@ class ModuleManagerFixed:
     def _setup_simple_device(self, target_devices: List[AudioDevice], volume: float) -> bool:
         """Setup simplified virtual device without LADSPA"""
         
+        # Store target devices for volume propagation
+        self.target_devices = target_devices.copy()
+        
         # Step 1: Create null sink (virtual device)
         null_sink_args = (f"sink_name={self.virtual_device_name} "
                          f"sink_properties=device.description='Multi-Sound Virtual Output' "
@@ -196,6 +202,9 @@ class ModuleManagerFixed:
         """Remove all multi-sound related modules"""
         # Stop volume monitoring first
         self.stop_volume_monitoring()
+        
+        # Clear target devices
+        self.target_devices.clear()
         
         if not self.loaded_modules:
             logger.info("No modules to clean up")
@@ -289,6 +298,43 @@ class ModuleManagerFixed:
             logger.error(f"Error setting virtual device volume: {e}")
             return False
     
+    def _set_device_volume(self, device_id: str, volume: float) -> bool:
+        """Set volume of a specific output device"""
+        try:
+            # Convert volume (0.0-2.0) to percentage (0-200%)
+            volume_percent = int(volume * 100)
+            volume_percent = max(0, min(200, volume_percent))  # Clamp to 0-200%
+            
+            success, output = self._run_pactl_command(
+                ['set-sink-volume', device_id, f'{volume_percent}%']
+            )
+            
+            if success:
+                logger.debug(f"Set device {device_id} volume to {volume_percent}%")
+                return True
+            else:
+                logger.warning(f"Failed to set volume for device {device_id}: {output}")
+                return False
+                
+        except Exception as e:
+            logger.error(f"Error setting device {device_id} volume: {e}")
+            return False
+    
+    def _propagate_volume_to_devices(self, volume: float):
+        """Propagate volume changes to all target devices"""
+        if not self.target_devices:
+            return
+        
+        success_count = 0
+        for device in self.target_devices:
+            if self._set_device_volume(device.id, volume):
+                success_count += 1
+        
+        if success_count > 0:
+            logger.info(f"Propagated volume {volume:.2f} to {success_count}/{len(self.target_devices)} devices")
+        else:
+            logger.warning(f"Failed to propagate volume to any of {len(self.target_devices)} devices")
+    
     def start_volume_monitoring(self):
         """Start monitoring volume changes of the virtual device"""
         if self.volume_monitor_running:
@@ -326,6 +372,9 @@ class ModuleManagerFixed:
                         logger.info(f"Volume changed: {last_volume:.2f} -> {current_volume:.2f}")
                         last_volume = current_volume
                         self.current_volume = current_volume
+                        
+                        # Propagate volume changes to all target devices
+                        self._propagate_volume_to_devices(current_volume)
                         
                         # Notify callback if set
                         if self.volume_callback:
